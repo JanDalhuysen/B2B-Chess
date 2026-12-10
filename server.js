@@ -10,6 +10,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
+import { requestLLM, resolveModel } from './llm_provider.js';
 
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -20,6 +21,7 @@ const io = new Server(httpServer);
 let chess = new Chess();
 
 let gameActive = false;
+let moveCommentary = null;
 
 let whiteBotProcess = null;
 let blackBotProcess = null;
@@ -138,6 +140,59 @@ function normalizePlayerConfig(player) {
   return { kind: 'human' };
 }
 
+function resetCommentary(options) {
+  moveCommentary?.controller.abort();
+  moveCommentary = null;
+  io.emit('clearMoveCommentary');
+
+  const [white, black] = [whitePlayerConfig, blackPlayerConfig];
+  const humanVsLLM = (white.kind === 'human' && black.kind === 'ai') || (white.kind === 'ai' && black.kind === 'human');
+  const explainLLMMoves = options?.explainLLMMoves === true;
+  const evaluateHumanMoves = options?.evaluateHumanMoves === true;
+  if (humanVsLLM && (explainLLMMoves || evaluateHumanMoves)) {
+    const player = white.kind === 'ai' ? white : black;
+    moveCommentary = {
+      provider: player.provider,
+      model: resolveModel(player.provider, player.model),
+      llmColor: white.kind === 'ai' ? 'w' : 'b',
+      explainLLMMoves,
+      evaluateHumanMoves,
+      controller: new AbortController(),
+    };
+  }
+}
+
+async function commentOnMove(move) {
+  if (!moveCommentary) return;
+
+  const { provider, model, llmColor, explainLLMMoves, evaluateHumanMoves, controller } = moveCommentary;
+  const isLLMMove = move.color === llmColor;
+  if (isLLMMove ? !explainLLMMoves : !evaluateHumanMoves) return;
+
+  const color = move.color === 'w' ? 'White' : 'Black';
+  const instruction = isLLMMove
+    ? 'Explain the chess rationale for the LLM move that was just played, including its immediate purpose and any relevant plan.'
+    : 'Evaluate the human move that was just played. Begin with “Good:” or “Bad:” and explain why based on the position. Focus on what the human move accomplished or missed. Do not discuss the LLM opponent’s intentions, plans, or future moves.';
+  const prompt = [
+    instruction,
+    'Use up to three short sentences of plain text.',
+    `Position before the move (FEN): ${move.before}`,
+    `Move played: ${color} ${move.san}`,
+    `Position after the move (FEN): ${move.after}`,
+  ].join('\n');
+
+  const { signal } = controller;
+  try {
+    const text = await requestLLM({ prompt, provider, model, signal, timeout: 15000 });
+    if (signal.aborted || !text) return;
+
+    const moveNumber = Number(move.before.split(' ')[5]);
+    io.emit('moveCommentary', { moveNumber, color, san: move.san, isLLMMove, text });
+  } catch (error) {
+    if (!signal.aborted) console.error('Move commentary failed:', error.message);
+  }
+}
+
 io.on('connection', (socket) => {
   console.log('a user connected');
   socket.emit('boardState', chess.fen());
@@ -146,19 +201,20 @@ io.on('connection', (socket) => {
     console.log('user disconnected');
   });
 
-  socket.on('startGame', ({ white, black }) => {
+  socket.on('startGame', ({ white, black, commentary }) => {
     if (gameActive) {
       console.log('Game already active.');
       return;
     }
 
+    whitePlayerConfig = normalizePlayerConfig(white);
+    blackPlayerConfig = normalizePlayerConfig(black);
+    resetCommentary(commentary);
+
     chess = new Chess();
     io.emit('boardState', chess.fen());
     io.emit('gameStatus', 'Game started!');
     io.emit('gamePgn', '');
-
-    whitePlayerConfig = normalizePlayerConfig(white);
-    blackPlayerConfig = normalizePlayerConfig(black);
 
     if (whiteBotProcess) {
       whiteBotProcess.kill();
@@ -251,6 +307,7 @@ io.on('connection', (socket) => {
     if (result) {
       io.emit('boardState', chess.fen());
       io.emit('gamePgn', chess.pgn());
+      void commentOnMove(result);
 
       if (chess.turn() === 'w' && whiteIsBot) {
         currentTurn = 'w';
@@ -275,6 +332,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('resetGame', () => {
+    resetCommentary();
     if (whiteBotProcess) {
       whiteBotProcess.kill();
       whiteBotProcess = null;
@@ -428,6 +486,7 @@ jan_server.tool(
       if (result) {
         io.emit('boardState', chess.fen());
         io.emit('gamePgn', chess.pgn());
+        void commentOnMove(result);
 
         if (chess.turn() === 'w' && whiteIsBot) {
           currentTurn = 'w';
