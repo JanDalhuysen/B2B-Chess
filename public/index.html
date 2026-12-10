@@ -172,6 +172,41 @@
         box-shadow: 0 0 0 3px rgba(189, 147, 249, 0.3);
       }
 
+      #commentaryOptions {
+        border: 1px solid var(--comment);
+        border-radius: 6px;
+        padding: 10px;
+        margin-bottom: 15px;
+      }
+
+      #commentaryOptions input {
+        width: auto;
+        margin: 0 6px 0 0;
+        accent-color: var(--purple);
+      }
+
+      #moveCommentary {
+        margin-top: 15px;
+      }
+
+      #commentaryList {
+        list-style: none;
+      }
+
+      #commentaryList li {
+        padding: 10px;
+        margin-top: 8px;
+        border-radius: 6px;
+        background: var(--current-line);
+        overflow-wrap: anywhere;
+      }
+
+      #commentaryList strong {
+        display: block;
+        margin-bottom: 4px;
+        color: var(--cyan);
+      }
+
       .setup-status {
         font-size: 0.9rem;
         color: var(--comment);
@@ -404,6 +439,12 @@
 
         <datalist id="openrouterModelList"></datalist>
 
+        <fieldset id="commentaryOptions" class="hidden">
+          <legend>Move commentary for the next game</legend>
+          <label><input type="checkbox" id="explainLLMMoves" /> Explain the LLM’s moves</label>
+          <label><input type="checkbox" id="evaluateHumanMoves" /> Get feedback on my moves</label>
+        </fieldset>
+
         <div class="buttons">
           <button id="startGame">Start Game</button>
           <button id="resetGame">Reset Game</button>
@@ -414,6 +455,10 @@
           <div id="status">Ready to start game</div>
           <h3>Move History</h3>
           <div id="pgn">No moves yet</div>
+          <section id="moveCommentary" aria-labelledby="commentaryHeading" class="hidden">
+            <h3 id="commentaryHeading">Move Commentary</h3>
+            <ol id="commentaryList" aria-live="polite"></ol>
+          </section>
         </div>
       </div>
     </div>
@@ -583,8 +628,16 @@
         }
       }
 
+      function updateCommentaryOptions() {
+        const white = $('#whitePlayerType').val();
+        const black = $('#blackPlayerType').val();
+        const humanVsLLM = (white === 'human' && black === 'ai') || (white === 'ai' && black === 'human');
+        $('#commentaryOptions').toggleClass('hidden', !humanVsLLM).prop('disabled', !humanVsLLM);
+      }
+
       function updateSideUI(side) {
         const prefix = side === 'white' ? 'white' : 'black';
+        updateCommentaryOptions();
         const kind = $(`#${prefix}PlayerType`).val();
         const provider = $(`#${prefix}AiProvider`).val();
 
@@ -815,6 +868,35 @@
         pgn.text(pgnStr);
       });
 
+      function clearMoveCommentary() {
+        $('#commentaryList').empty();
+        $('#moveCommentary').addClass('hidden');
+      }
+
+      socket.on('connect', clearMoveCommentary);
+      socket.on('clearMoveCommentary', clearMoveCommentary);
+      socket.on('moveCommentary', ({ moveNumber, color, san, isLLMMove, text }) => {
+        const ply = 2 * moveNumber + (color === 'Black' ? 1 : 0);
+        const label = isLLMMove ? 'LLM explanation' : 'Your move feedback';
+        const entry = $('<li>').attr('data-ply', ply);
+        $('<strong>')
+          .text(`${moveNumber}${color === 'White' ? '.' : '...'} ${san} · ${label}`)
+          .appendTo(entry);
+        $('<p>').text(text).appendTo(entry);
+
+        const list = $('#commentaryList');
+        const next = list
+          .children()
+          .filter((_, item) => Number(item.dataset.ply) > ply)
+          .first();
+        if (next.length) {
+          entry.insertBefore(next);
+        } else {
+          list.append(entry);
+        }
+        $('#moveCommentary').removeClass('hidden');
+      });
+
       $('#startGame').on('click', () => {
         whitePlayerConfig = getSideConfig('white');
         blackPlayerConfig = getSideConfig('black');
@@ -823,6 +905,10 @@
         socket.emit('startGame', {
           white: whitePlayerConfig,
           black: blackPlayerConfig,
+          commentary: {
+            explainLLMMoves: $('#explainLLMMoves').is(':checked'),
+            evaluateHumanMoves: $('#evaluateHumanMoves').is(':checked'),
+          },
         });
       });
 

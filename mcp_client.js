@@ -1,55 +1,9 @@
 import { io } from 'socket.io-client';
 import { Chess } from 'chess.js';
-import axios from 'axios';
-import 'dotenv/config';
+import { requestLLM, resolveModel } from './llm_provider.js';
 
-// Environment variables are accessed directly from process.env to allow for runtime updates
-
-const SERVER_URL = 'http://localhost:3000';
+const SERVER_URL = `http://localhost:${process.env.PORT || 3000}`;
 const chess = new Chess();
-
-async function getLLMChoice({ prompt, provider, model }) {
-  const { OLLAMA_URL = 'http://localhost:11434', OPENROUTER_API_KEY } = process.env;
-
-  if (provider === 'ollama') {
-    if (!model) {
-      throw new Error('Missing Ollama model. Select a model in the UI or set OLLAMA_MODEL.');
-    }
-
-    const response = await axios.post(`${OLLAMA_URL}/api/generate`, {
-      model,
-      prompt,
-      stream: false,
-    });
-    return response.data.response.trim();
-  }
-
-  if (provider === 'openrouter') {
-    if (!OPENROUTER_API_KEY) {
-      throw new Error('Missing OPENROUTER_API_KEY for OpenRouter provider.');
-    }
-    if (!model) {
-      throw new Error('Missing OpenRouter model. Select a model in the UI or set OPENROUTER_MODEL.');
-    }
-
-    const response = await axios.post(
-      'https://openrouter.ai/api/v1/chat/completions',
-      {
-        model,
-        messages: [{ role: 'user', content: prompt }],
-      },
-      {
-        headers: {
-          Authorization: `Bearer ${OPENROUTER_API_KEY}`,
-        },
-      },
-    );
-    console.log(response.data);
-    return response.data.choices[0].message.content.trim();
-  }
-
-  throw new Error(`Invalid provider: ${provider}`);
-}
 
 async function main() {
   const playerColor = process.argv[2];
@@ -67,7 +21,7 @@ async function main() {
   }
 
   const provider = providerArg;
-  const model = modelArg || (provider === 'ollama' ? process.env.OLLAMA_MODEL : process.env.OPENROUTER_MODEL);
+  const model = resolveModel(provider, modelArg);
 
   console.log(`MCP client playing as ${playerColor === 'w' ? 'White' : 'Black'}`);
   console.log(`Provider: ${provider}, model: ${model || 'none'}`);
@@ -119,7 +73,7 @@ async function main() {
     const maxAttempts = 5;
 
     while (!validMove && attempts < maxAttempts) {
-      move = await getLLMChoice({ prompt, provider, model });
+      move = await requestLLM({ prompt, provider, model });
       move = move.trim();
       console.log(`LLM suggested move: ${move}`);
 

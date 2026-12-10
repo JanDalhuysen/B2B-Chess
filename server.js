@@ -10,6 +10,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
+import { requestLLM, resolveModel } from './llm_provider.js';
 
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -21,6 +22,7 @@ let chess = new Chess();
 
 let gameActive = false;
 let gameOverStatus = null;
+let moveCommentary = null;
 
 let whiteBotProcess = null;
 let blackBotProcess = null;
@@ -131,6 +133,59 @@ function normalizePlayerConfig(player) {
   return { kind: 'human' };
 }
 
+function resetCommentary(options) {
+  moveCommentary?.controller.abort();
+  moveCommentary = null;
+  io.emit('clearMoveCommentary');
+
+  const [white, black] = [whitePlayerConfig, blackPlayerConfig];
+  const humanVsLLM = (white.kind === 'human' && black.kind === 'ai') || (white.kind === 'ai' && black.kind === 'human');
+  const explainLLMMoves = options?.explainLLMMoves === true;
+  const evaluateHumanMoves = options?.evaluateHumanMoves === true;
+  if (humanVsLLM && (explainLLMMoves || evaluateHumanMoves)) {
+    const player = white.kind === 'ai' ? white : black;
+    moveCommentary = {
+      provider: player.provider,
+      model: resolveModel(player.provider, player.model),
+      llmColor: white.kind === 'ai' ? 'w' : 'b',
+      explainLLMMoves,
+      evaluateHumanMoves,
+      controller: new AbortController(),
+    };
+  }
+}
+
+async function commentOnMove(move) {
+  if (!moveCommentary) return;
+
+  const { provider, model, llmColor, explainLLMMoves, evaluateHumanMoves, controller } = moveCommentary;
+  const isLLMMove = move.color === llmColor;
+  if (isLLMMove ? !explainLLMMoves : !evaluateHumanMoves) return;
+
+  const color = move.color === 'w' ? 'White' : 'Black';
+  const instruction = isLLMMove
+    ? 'Explain the chess rationale for the LLM move that was just played, including its immediate purpose and any relevant plan.'
+    : 'Evaluate the human move that was just played. Begin with “Good:” or “Bad:” and explain why based on the position. Focus on what the human move accomplished or missed. Do not discuss the LLM opponent’s intentions, plans, or future moves.';
+  const prompt = [
+    instruction,
+    'Use up to three short sentences of plain text.',
+    `Position before the move (FEN): ${move.before}`,
+    `Move played: ${color} ${move.san}`,
+    `Position after the move (FEN): ${move.after}`,
+  ].join('\n');
+
+  const { signal } = controller;
+  try {
+    const text = await requestLLM({ prompt, provider, model, signal, timeout: 15000 });
+    if (signal.aborted || !text) return;
+
+    const moveNumber = Number(move.before.split(' ')[5]);
+    io.emit('moveCommentary', { moveNumber, color, san: move.san, isLLMMove, text });
+  } catch (error) {
+    if (!signal.aborted) console.error('Move commentary failed:', error.message);
+  }
+}
+
 io.on('connection', (socket) => {
   console.log('a user connected');
   socket.emit('boardState', chess.fen(), Boolean(gameOverStatus));
@@ -143,20 +198,21 @@ io.on('connection', (socket) => {
     console.log('user disconnected');
   });
 
-  socket.on('startGame', ({ white, black }) => {
+  socket.on('startGame', ({ white, black, commentary }) => {
     if (gameActive) {
       console.log('Game already active.');
       return;
     }
+
+    whitePlayerConfig = normalizePlayerConfig(white);
+    blackPlayerConfig = normalizePlayerConfig(black);
+    resetCommentary(commentary);
 
     chess = new Chess();
     gameOverStatus = null;
     io.emit('boardState', chess.fen(), false);
     io.emit('gameStatus', 'Game started!');
     io.emit('gamePgn', '');
-
-    whitePlayerConfig = normalizePlayerConfig(white);
-    blackPlayerConfig = normalizePlayerConfig(black);
 
     if (whitePlayerConfig.kind === 'engine') {
       const bot = spawn(`${BOT_PATH}${whitePlayerConfig.bot}`, [], {
@@ -216,16 +272,18 @@ io.on('connection', (socket) => {
     if (!gameActive) return;
     console.log(`Received move: ${JSON.stringify(move)}`);
 
+    let result;
     try {
-      chess.move(move);
+      result = chess.move(move);
     } catch {
       socket.emit('gameStatus', 'Invalid move');
       return;
     }
-    afterMove();
+    afterMove(result);
   });
 
   socket.on('resetGame', () => {
+    resetCommentary();
     gameActive = false;
     gameOverStatus = null;
     stopPlayers();
@@ -247,7 +305,7 @@ function stopPlayers() {
   blackMcpProcess = null;
 }
 
-function afterMove() {
+function afterMove(move) {
   if (chess.isCheckmate()) {
     const whiteWon = chess.turn() === 'b';
     chess.setHeader('Result', whiteWon ? '1-0' : '0-1');
@@ -264,6 +322,7 @@ function afterMove() {
 
   io.emit('boardState', chess.fen(), Boolean(gameOverStatus));
   io.emit('gamePgn', chess.pgn());
+  void commentOnMove(move);
   if (gameOverStatus) {
     io.emit('gameStatus', gameOverStatus);
     return;
@@ -294,13 +353,14 @@ function handleBotOutput(output, color) {
   const move = bestmoveLine?.split(' ')[1];
   if (!move) return;
 
+  let result;
   try {
-    chess.move(move);
+    result = chess.move(move);
   } catch (error) {
     console.error(`Error making move from ${color} bot (${move}): ${error.message}`);
     return;
   }
-  afterMove();
+  afterMove(result);
 }
 
 const jan_server = new McpServer({
@@ -345,8 +405,8 @@ jan_server.tool(
     }
 
     try {
-      chess.move(move);
-      afterMove();
+      const result = chess.move(move);
+      afterMove(result);
       return {
         content: [{ type: 'text', text: `Move successful. New FEN: ${chess.fen()}` }],
       };
