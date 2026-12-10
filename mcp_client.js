@@ -79,12 +79,12 @@ async function main() {
     console.log('Connected to server.');
   });
 
-  socket.on('boardState', (fen) => {
+  socket.on('boardState', (fen, gameOver) => {
     chess.load(fen);
     console.log(`Board updated: ${fen}`);
 
     // Check if it's this player's turn
-    if (chess.turn() === playerColor) {
+    if (!gameOver && chess.turn() === playerColor) {
       makeMove();
     }
   });

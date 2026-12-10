@@ -20,17 +20,10 @@ const io = new Server(httpServer);
 let chess = new Chess();
 
 let gameActive = false;
+let gameOverStatus = null;
 
 let whiteBotProcess = null;
 let blackBotProcess = null;
-
-let currentTurn = 'w';
-
-let whiteIsBot = true;
-let blackIsBot = true;
-
-let whiteIsMcp = false;
-let blackIsMcp = false;
 
 let whiteMcpProcess = null;
 let blackMcpProcess = null;
@@ -140,7 +133,11 @@ function normalizePlayerConfig(player) {
 
 io.on('connection', (socket) => {
   console.log('a user connected');
-  socket.emit('boardState', chess.fen());
+  socket.emit('boardState', chess.fen(), Boolean(gameOverStatus));
+  if (gameOverStatus) {
+    socket.emit('gamePgn', chess.pgn());
+    socket.emit('gameStatus', gameOverStatus);
+  }
 
   socket.on('disconnect', () => {
     console.log('user disconnected');
@@ -153,58 +150,38 @@ io.on('connection', (socket) => {
     }
 
     chess = new Chess();
-    io.emit('boardState', chess.fen());
+    gameOverStatus = null;
+    io.emit('boardState', chess.fen(), false);
     io.emit('gameStatus', 'Game started!');
     io.emit('gamePgn', '');
 
     whitePlayerConfig = normalizePlayerConfig(white);
     blackPlayerConfig = normalizePlayerConfig(black);
 
-    if (whiteBotProcess) {
-      whiteBotProcess.kill();
-      whiteBotProcess = null;
-    }
-    if (blackBotProcess) {
-      blackBotProcess.kill();
-      blackBotProcess = null;
-    }
-    if (whiteMcpProcess) {
-      whiteMcpProcess.kill();
-      whiteMcpProcess = null;
-    }
-    if (blackMcpProcess) {
-      blackMcpProcess.kill();
-      blackMcpProcess = null;
-    }
-
-    // Determine if players are human or bot
-    whiteIsBot = whitePlayerConfig.kind !== 'human';
-    blackIsBot = blackPlayerConfig.kind !== 'human';
-    whiteIsMcp = whitePlayerConfig.kind === 'ai';
-    blackIsMcp = blackPlayerConfig.kind === 'ai';
-
     if (whitePlayerConfig.kind === 'engine') {
-      whiteBotProcess = spawn(`${BOT_PATH}${whitePlayerConfig.bot}`, [], {
+      const bot = spawn(`${BOT_PATH}${whitePlayerConfig.bot}`, [], {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
-      whiteBotProcess.stdout.on('data', (data) => {
+      whiteBotProcess = bot;
+      bot.stdout.on('data', (data) => {
         console.log(`White Bot: ${data}`);
-        handleBotOutput(data.toString(), 'w');
+        if (bot === whiteBotProcess) handleBotOutput(data.toString(), 'w');
       });
-      whiteBotProcess.stderr.on('data', (data) => {
+      bot.stderr.on('data', (data) => {
         console.error(`White Bot Error: ${data}`);
       });
     }
 
     if (blackPlayerConfig.kind === 'engine') {
-      blackBotProcess = spawn(`${BOT_PATH}${blackPlayerConfig.bot}`, [], {
+      const bot = spawn(`${BOT_PATH}${blackPlayerConfig.bot}`, [], {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
-      blackBotProcess.stdout.on('data', (data) => {
+      blackBotProcess = bot;
+      bot.stdout.on('data', (data) => {
         console.log(`Black Bot: ${data}`);
-        handleBotOutput(data.toString(), 'b');
+        if (bot === blackBotProcess) handleBotOutput(data.toString(), 'b');
       });
-      blackBotProcess.stderr.on('data', (data) => {
+      bot.stderr.on('data', (data) => {
         console.error(`Black Bot Error: ${data}`);
       });
     }
@@ -232,150 +209,98 @@ io.on('connection', (socket) => {
     }
 
     gameActive = true;
-    currentTurn = 'w';
-
-    if (whitePlayerConfig.kind === 'engine') {
-      makeBotMove();
-    } else if (whitePlayerConfig.kind === 'ai') {
-      io.emit('gameStatus', 'Waiting for MCP move from White');
-    } else {
-      io.emit('gameStatus', 'White human to move');
-    }
+    scheduleTurn();
   });
 
   socket.on('makeMove', (move) => {
     if (!gameActive) return;
     console.log(`Received move: ${JSON.stringify(move)}`);
 
-    const result = chess.move(move);
-    if (result) {
-      io.emit('boardState', chess.fen());
-      io.emit('gamePgn', chess.pgn());
-
-      if (chess.turn() === 'w' && whiteIsBot) {
-        currentTurn = 'w';
-        if (whiteIsMcp) {
-          io.emit('gameStatus', 'Waiting for MCP move from White');
-        } else {
-          makeBotMove();
-        }
-      } else if (chess.turn() === 'b' && blackIsBot) {
-        currentTurn = 'b';
-        if (blackIsMcp) {
-          io.emit('gameStatus', 'Waiting for MCP move from Black');
-        } else {
-          makeBotMove();
-        }
-      } else {
-        io.emit('gameStatus', `${chess.turn() === 'w' ? 'White' : 'Black'} human to move`);
-      }
-    } else {
+    try {
+      chess.move(move);
+    } catch {
       socket.emit('gameStatus', 'Invalid move');
+      return;
     }
+    afterMove();
   });
 
   socket.on('resetGame', () => {
-    if (whiteBotProcess) {
-      whiteBotProcess.kill();
-      whiteBotProcess = null;
-    }
-    if (blackBotProcess) {
-      blackBotProcess.kill();
-      blackBotProcess = null;
-    }
+    gameActive = false;
+    gameOverStatus = null;
+    stopPlayers();
     chess = new Chess();
-    io.emit('boardState', chess.fen());
+    io.emit('boardState', chess.fen(), false);
     io.emit('gameStatus', 'Game reset.');
     io.emit('gamePgn', '');
-    gameActive = false;
-    currentTurn = 'w';
-
-    if (whiteMcpProcess) {
-      whiteMcpProcess.kill();
-      whiteMcpProcess = null;
-    }
-    if (blackMcpProcess) {
-      blackMcpProcess.kill();
-      blackMcpProcess = null;
-    }
   });
 });
 
-async function makeBotMove() {
-  if (!gameActive) return;
+function stopPlayers() {
+  whiteBotProcess?.kill();
+  blackBotProcess?.kill();
+  whiteMcpProcess?.kill();
+  blackMcpProcess?.kill();
+  whiteBotProcess = null;
+  blackBotProcess = null;
+  whiteMcpProcess = null;
+  blackMcpProcess = null;
+}
 
-  const currentBot = currentTurn === 'w' ? whiteBotProcess : blackBotProcess;
-  const opponentBot = currentTurn === 'w' ? blackBotProcess : whiteBotProcess;
-
-  if (!currentBot) {
-    console.error(`No bot process for ${currentTurn} turn.`);
-    return;
+function afterMove() {
+  if (chess.isCheckmate()) {
+    const whiteWon = chess.turn() === 'b';
+    chess.setHeader('Result', whiteWon ? '1-0' : '0-1');
+    gameOverStatus = `Game over. ${whiteWon ? 'White' : 'Black'} wins by checkmate.`;
+  } else if (chess.isDraw()) {
+    chess.setHeader('Result', '1/2-1/2');
+    gameOverStatus = 'Game over. Draw.';
   }
 
-  io.emit('gameStatus', `${currentTurn === 'w' ? 'White' : 'Black'} bot thinking...`);
+  if (gameOverStatus) {
+    gameActive = false;
+    stopPlayers();
+  }
 
-  currentBot.stdin.write(`position fen ${chess.fen()}\n`);
-  // currentBot.stdin.write(`go infinite\n`);
-  currentBot.stdin.write(`go movetime 1000\n`);
+  io.emit('boardState', chess.fen(), Boolean(gameOverStatus));
+  io.emit('gamePgn', chess.pgn());
+  if (gameOverStatus) {
+    io.emit('gameStatus', gameOverStatus);
+    return;
+  }
+  scheduleTurn();
+}
+
+function scheduleTurn() {
+  const whiteToMove = chess.turn() === 'w';
+  const color = whiteToMove ? 'White' : 'Black';
+  const player = whiteToMove ? whitePlayerConfig : blackPlayerConfig;
+  if (player.kind === 'engine') {
+    const bot = whiteToMove ? whiteBotProcess : blackBotProcess;
+    io.emit('gameStatus', `${color} bot thinking...`);
+    bot.stdin.write(`position fen ${chess.fen()}\n`);
+    bot.stdin.write('go movetime 1000\n');
+  } else if (player.kind === 'ai') {
+    io.emit('gameStatus', `Waiting for MCP move from ${color}`);
+  } else {
+    io.emit('gameStatus', `${color} human to move`);
+  }
 }
 
 function handleBotOutput(output, color) {
-  if (!gameActive) return;
+  if (!gameActive || chess.turn() !== color) return;
 
-  const lines = output.split('\n');
-  const bestmoveLine = lines.find((line) => line.startsWith('bestmove'));
+  const bestmoveLine = output.split('\n').find((line) => line.startsWith('bestmove'));
+  const move = bestmoveLine?.split(' ')[1];
+  if (!move) return;
 
-  if (bestmoveLine) {
-    const move = bestmoveLine.split(' ')[1];
-    if (move) {
-      try {
-        console.log(`Bot ${color} move: ${move}`);
-        const result = chess.move(move);
-        if (result) {
-          io.emit('boardState', chess.fen());
-          io.emit('gamePgn', chess.pgn());
-
-          // if (chess.game_over()) {
-          //   gameActive = false;
-          //   let status = 'Game Over: ';
-          //   if (chess.in_checkmate()) {
-          //     status += `${currentTurn === 'w' ? 'Black' : 'White'} wins by checkmate!`;
-          //   } else if (chess.in_draw()) {
-          //     status += 'Draw!';
-          //   } else {
-          //     status += 'Stalemate!';
-          //   }
-          //   io.emit('gameStatus', status);
-          //   if (whiteBotProcess) whiteBotProcess.kill();
-          //   if (blackBotProcess) blackBotProcess.kill();
-          // } else {
-          // Only switch to bot move if the current player is a bot
-          if (chess.turn() === 'w' && whiteIsBot) {
-            currentTurn = 'w';
-            if (whiteIsMcp) {
-              io.emit('gameStatus', 'Waiting for MCP move from White');
-            } else if (whiteBotProcess) {
-              makeBotMove();
-            }
-          } else if (chess.turn() === 'b' && blackIsBot) {
-            currentTurn = 'b';
-            if (blackIsMcp) {
-              io.emit('gameStatus', 'Waiting for MCP move from Black');
-            } else if (blackBotProcess) {
-              makeBotMove();
-            }
-          } else {
-            io.emit('gameStatus', `${chess.turn() === 'w' ? 'White' : 'Black'} human to move`);
-          }
-          // }
-        } else {
-          console.error(`Invalid move received from ${color} bot: ${move}`);
-        }
-      } catch (error) {
-        console.error(`Error making move from ${color} bot (${move}): ${error.message}`);
-      }
-    }
+  try {
+    chess.move(move);
+  } catch (error) {
+    console.error(`Error making move from ${color} bot (${move}): ${error.message}`);
+    return;
   }
+  afterMove();
 }
 
 const jan_server = new McpServer({
@@ -415,56 +340,16 @@ jan_server.tool(
     move: z.string().describe('The move to make in algebraic notation (e.g., e2e4, e7e8q).'),
   },
   async ({ move }) => {
+    if (!gameActive) {
+      return { isError: true, content: [{ type: 'text', text: 'No game is active.' }] };
+    }
+
     try {
-      // If move is an object, try to extract the move string
-      let moveStr = move;
-      if (typeof move === 'object' && move !== null) {
-        // Try common property names
-        moveStr = move.move || move.value || move.toString();
-      }
-      console.log(`MCP making move: ${moveStr}`);
-
-      const result = chess.move(moveStr);
-      if (result) {
-        io.emit('boardState', chess.fen());
-        io.emit('gamePgn', chess.pgn());
-
-        if (chess.turn() === 'w' && whiteIsBot) {
-          currentTurn = 'w';
-          if (whiteIsMcp) {
-            io.emit('gameStatus', 'Waiting for MCP move from White');
-          } else if (whiteBotProcess) {
-            makeBotMove();
-          }
-        } else if (chess.turn() === 'b' && blackIsBot) {
-          currentTurn = 'b';
-          if (blackIsMcp) {
-            io.emit('gameStatus', 'Waiting for MCP move from Black');
-          } else if (blackBotProcess) {
-            makeBotMove();
-          }
-        } else {
-          io.emit('gameStatus', `${chess.turn() === 'w' ? 'White' : 'Black'} human to move`);
-        }
-
-        return {
-          content: [
-            {
-              type: 'text',
-              text: `Move successful. New FEN: ${chess.fen()}`,
-            },
-          ],
-        };
-      } else {
-        return {
-          content: [
-            {
-              type: 'text',
-              text: 'Invalid move.',
-            },
-          ],
-        };
-      }
+      chess.move(move);
+      afterMove();
+      return {
+        content: [{ type: 'text', text: `Move successful. New FEN: ${chess.fen()}` }],
+      };
     } catch (error) {
       return {
         content: [
@@ -483,64 +368,5 @@ jan_server.connect(transport);
 
 const port = process.env.PORT || 3000;
 httpServer.listen(port, () => {
-  console.log(`Server is running at http://localhost:${port}`);
+  console.log(`Server is running at http://localhost:${httpServer.address().port}`);
 });
-
-// jan_server.tool("make_move",
-//   z.object({
-//     method: z.literal('make_move'),
-//     params: z.object({
-//       move: z.string().describe('The move to make in algebraic notation (e.g., e2e4, e7e8q).'),
-//     }),
-//   }),
-//   async ({ params }) => {
-//     try {
-//       const result = chess.move(params.move);
-//       if (result) {
-//         // io.emit('boardState', chess.fen());
-//         io.emit('gamePgn', chess.pgn());
-
-//         if (chess.turn() === 'w' && whiteIsBot && whiteBotProcess) {
-//           currentTurn = 'w';
-//           makeBotMove();
-//         } else if (chess.turn() === 'b' && blackIsBot && blackBotProcess) {
-//           currentTurn = 'b';
-//           makeBotMove();
-//         } else if (chess.turn() === 'w' && whiteIsBot && whiteBot === 'mcp') {
-//           io.emit('gameStatus', 'Waiting for MCP move from White');
-//         } else if (chess.turn() === 'b' && blackIsBot && blackBot === 'mcp') {
-//           io.emit('gameStatus', 'Waiting for MCP move from Black');
-//         } else {
-//           io.emit('gameStatus', `${chess.turn() === 'w' ? 'White' : 'Black'} human to move`);
-//         }
-
-//         return {
-//           content: [
-//             {
-//               type: 'text',
-//               text: `Move successful. New FEN: ${chess.fen()}`,
-//             },
-//           ],
-//         };
-//       } else {
-//         return {
-//           content: [
-//             {
-//               type: 'text',
-//               text: 'Invalid move.',
-//             },
-//           ],
-//         };
-//       }
-//     } catch (error) {
-//       return {
-//         content: [
-//           {
-//             type: 'text',
-//             text: `Error making move: ${error.message}`,
-//           },
-//         ],
-//       };
-//     }
-//   }
-// );
